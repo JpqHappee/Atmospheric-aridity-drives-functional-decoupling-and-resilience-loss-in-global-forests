@@ -1,129 +1,303 @@
-import os
+#!/usr/bin/env python3
+"""Calculate moving-window AR(1) from monthly STL-residual GeoTIFFs.
+
+By default, input and output paths are resolved relative to this script:
+
+    data/residual/residual_kNDVI_YYYYMM.tif
+    results/ar1/autocorrelation_YYYYMM.tif
+
+The defaults can be overridden with command-line arguments; run
+``python AR_tif.py --help`` for details.
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import ExitStack
+from pathlib import Path
+import re
+
 import numpy as np
-import statsmodels.api as sm
 import rasterio
 from rasterio.windows import Window
+import statsmodels.api as sm
 from tqdm import tqdm
-import re
-from datetime import datetime
-from dateutil.relativedelta import relativedelta
-
-# 忽略0不能做被除数的情况
-np.seterr(divide='ignore', invalid='ignore')
-
-# 输入参数设置
-input_tif_folder = "I:/GPP and resilience/WUE_GPP/orgin_GPPflux/STL/residual/"
-output_folder = "I:/GPP and resilience/WUE_GPP/orgin_GPPflux/STL/residual/AR/"
-window_size = 60  # 滑动窗口大小(60个月)
-step = 1  # 滑动步长(1表示逐月滑动)
-
-# 创建输出文件夹
-os.makedirs(output_folder, exist_ok=True)
-
-# 获取所有TIF文件并按时间排序
-tif_files = sorted([f for f in os.listdir(input_tif_folder) if f.endswith('.tif')])
-num_files = len(tif_files)
-
-if num_files < window_size:
-    raise ValueError(f"时间序列长度({num_files})小于窗口大小({window_size})")
 
 
-# 从文件名中提取时间信息
-def extract_date_from_filename(filename):
-    # 假设文件名中包含日期信息，如"200501.tif"或"GPP_200501_residual.tif"
-    match = re.search(r'(\d{6})', filename)
-    if match:
-        return match.group(1)
-    else:
-        raise ValueError(f"无法从文件名 {filename} 中提取日期信息")
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_INPUT_DIR = SCRIPT_DIR / "data" / "residual"
+DEFAULT_OUTPUT_DIR = SCRIPT_DIR / "results" / "ar1"
+DEFAULT_MEAN_OUTPUT = SCRIPT_DIR / "results" / "kNDVIAR_20012021_mean.tif"
+DATE_PATTERN = re.compile(r"(?<!\d)(\d{6})(?!\d)")
 
 
-# 获取第一个文件的日期作为基准
-base_date_str = extract_date_from_filename(tif_files[0])
-base_date = datetime.strptime(base_date_str, "%Y%m")
-
-# 读取第一个文件获取元数据
-with rasterio.open(os.path.join(input_tif_folder, tif_files[0])) as src:
-    meta = src.meta
-    height, width = src.height, src.width
-
-# 更新元数据以匹配计算结果
-meta.update(dtype=rasterio.float32, count=1, nodata=np.nan)
-
-# 计算总窗口数量
-num_windows = num_files - window_size + 1
-
-
-# 处理函数
-def process_pixel_time_series(time_series_window):
-    """处理单个像素的时间序列窗口"""
-    valid_data = time_series_window[~np.isnan(time_series_window)]
-
-    if len(valid_data) > 1 and (valid_data != 0).any():
-        # 计算一阶自相关系数
-        autocorr = sm.tsa.acf(valid_data, fft=False, nlags=1)[1]
-
-        # 计算残差(使用差分计算)
-        residual = np.diff(valid_data)
-        residual_mean = residual.mean() if len(residual) > 0 else np.nan
-    else:
-        autocorr = np.nan
-        residual_mean = np.nan
-
-    return autocorr, residual_mean
-
-
-# 分块处理函数
-def process_in_chunks():
-    """分块处理大影像"""
-    chunk_size = 256  # 分块大小
-
-    # 为每个窗口创建输出文件
-    for win_idx in range(num_windows):
-        # 计算当前窗口的结束日期（精确月份计算）
-        end_date = base_date + relativedelta(months=+(win_idx + window_size - 1))
-        date_suffix = end_date.strftime("%Y%m")
-
-        autocorr_output = os.path.join(output_folder, f"autocorrelation_{date_suffix}.tif")
-        residual_output = os.path.join(output_folder, f"residual_{date_suffix}.tif")
-
-        with rasterio.open(autocorr_output, 'w', **meta) as autocorr_dst, \
-                rasterio.open(residual_output, 'w', **meta) as residual_dst:
-
-            for i in tqdm(range(0, height, chunk_size), desc=f"处理窗口 {win_idx + 1}/{num_windows} ({date_suffix})"):
-                for j in range(0, width, chunk_size):
-                    # 确定当前块的大小
-                    win_height = min(chunk_size, height - i)
-                    win_width = min(chunk_size, width - j)
-                    window = Window(j, i, win_width, win_height)
-
-                    # 初始化结果数组
-                    autocorr_results = np.full((win_height, win_width), np.nan, dtype=np.float32)
-                    residual_results = np.full((win_height, win_width), np.nan, dtype=np.float32)
-
-                    # 读取当前窗口的时间序列数据
-                    time_series_data = []
-                    for tif_file in tif_files[win_idx:win_idx + window_size]:
-                        with rasterio.open(os.path.join(input_tif_folder, tif_file)) as src:
-                            data = src.read(1, window=window)
-                        time_series_data.append(data)
-
-                    time_series_stack = np.stack(time_series_data, axis=-1)  # (h, w, t)
-
-                    # 处理每个像素
-                    for x in range(win_height):
-                        for y in range(win_width):
-                            pixel_series = time_series_stack[x, y, :]
-                            autocorr, residual = process_pixel_time_series(pixel_series)
-                            autocorr_results[x, y] = autocorr
-                            residual_results[x, y] = residual
-
-                    # 写入结果
-                    autocorr_dst.write(autocorr_results, 1, window=window)
-                    residual_dst.write(residual_results, 1, window=window)
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Calculate lag-1 autocorrelation in moving windows of monthly "
+            "STL-residual GeoTIFFs."
+        )
+    )
+    parser.add_argument(
+        "--input-dir",
+        type=Path,
+        default=DEFAULT_INPUT_DIR,
+        help=f"Monthly residual GeoTIFF directory (default: {DEFAULT_INPUT_DIR}).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=DEFAULT_OUTPUT_DIR,
+        help=f"Moving-window AR(1) output directory (default: {DEFAULT_OUTPUT_DIR}).",
+    )
+    parser.add_argument(
+        "--window-size",
+        type=int,
+        default=60,
+        help="Moving-window length in months (default: 60).",
+    )
+    parser.add_argument(
+        "--step",
+        type=int,
+        default=1,
+        help="Moving-window step in months (default: 1).",
+    )
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=256,
+        help="Raster processing block size in pixels (default: 256).",
+    )
+    parser.add_argument(
+        "--mean-output",
+        type=Path,
+        default=DEFAULT_MEAN_OUTPUT,
+        help=(
+            "Output path for the temporal mean of the moving-window AR(1) "
+            f"layers (default: {DEFAULT_MEAN_OUTPUT})."
+        ),
+    )
+    parser.add_argument(
+        "--skip-mean",
+        action="store_true",
+        help="Do not create the temporal-mean AR(1) GeoTIFF.",
+    )
+    return parser.parse_args()
 
 
-# 执行处理
-process_in_chunks()
+def extract_month(path: Path) -> str:
+    """Extract a YYYYMM label from a filename and validate the month."""
+    match = DATE_PATTERN.search(path.stem)
+    if match is None:
+        raise ValueError(f"No YYYYMM date was found in filename: {path.name}")
 
-print(f"处理完成!共生成 {num_windows} 个窗口的结果")
+    label = match.group(1)
+    year, month = int(label[:4]), int(label[4:])
+    if year < 1 or not 1 <= month <= 12:
+        raise ValueError(f"Invalid YYYYMM date in filename: {path.name}")
+    return label
+
+
+def month_index(label: str) -> int:
+    """Convert YYYYMM to a monotonically increasing integer month index."""
+    return int(label[:4]) * 12 + int(label[4:]) - 1
+
+
+def list_monthly_tifs(input_dir: Path) -> list[Path]:
+    """Return monthly GeoTIFFs in chronological order after continuity checks."""
+    if not input_dir.is_dir():
+        raise FileNotFoundError(
+            f"Input directory does not exist: {input_dir}\n"
+            "Create data/residual beside AR_tif.py, or pass --input-dir."
+        )
+
+    files = [
+        path
+        for path in input_dir.iterdir()
+        if path.is_file() and path.suffix.lower() in {".tif", ".tiff"}
+    ]
+    if not files:
+        raise FileNotFoundError(f"No .tif or .tiff files were found in: {input_dir}")
+
+    dated_files = sorted((extract_month(path), path) for path in files)
+    labels = [label for label, _ in dated_files]
+    if len(labels) != len(set(labels)):
+        duplicates = sorted({label for label in labels if labels.count(label) > 1})
+        raise ValueError(f"Duplicate monthly files detected: {', '.join(duplicates)}")
+
+    for previous, current in zip(labels, labels[1:]):
+        if month_index(current) - month_index(previous) != 1:
+            raise ValueError(
+                "The monthly sequence is not continuous between "
+                f"{previous} and {current}."
+            )
+
+    return [path for _, path in dated_files]
+
+
+def validate_raster_grid(files: list[Path]) -> tuple[dict, int, int]:
+    """Check that all inputs use the same raster grid and return output metadata."""
+    with rasterio.open(files[0]) as reference:
+        profile = reference.profile.copy()
+        height, width = reference.height, reference.width
+        reference_crs = reference.crs
+        reference_transform = reference.transform
+
+    for path in files[1:]:
+        with rasterio.open(path) as source:
+            if (
+                source.height != height
+                or source.width != width
+                or source.crs != reference_crs
+                or source.transform != reference_transform
+            ):
+                raise ValueError(f"Raster grid does not match the first input: {path}")
+
+    profile.update(dtype="float32", count=1, nodata=np.nan)
+    return profile, height, width
+
+
+def calculate_ar1(series: np.ndarray) -> np.float32:
+    """Calculate AR(1) only for a complete, non-constant monthly window."""
+    if not np.all(np.isfinite(series)) or np.ptp(series) == 0:
+        return np.float32(np.nan)
+    return np.float32(sm.tsa.acf(series, fft=False, nlags=1)[1])
+
+
+def iter_blocks(height: int, width: int, chunk_size: int):
+    """Yield rasterio windows that tile a raster."""
+    for row_off in range(0, height, chunk_size):
+        block_height = min(chunk_size, height - row_off)
+        for col_off in range(0, width, chunk_size):
+            block_width = min(chunk_size, width - col_off)
+            yield Window(col_off, row_off, block_width, block_height)
+
+
+def calculate_moving_ar1(
+    files: list[Path],
+    output_dir: Path,
+    profile: dict,
+    height: int,
+    width: int,
+    window_size: int,
+    step: int,
+    chunk_size: int,
+) -> list[Path]:
+    """Create one AR(1) GeoTIFF for each requested moving window."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    start_indices = list(range(0, len(files) - window_size + 1, step))
+    output_files: list[Path] = []
+
+    for sequence_number, start_index in enumerate(start_indices, start=1):
+        window_files = files[start_index : start_index + window_size]
+        end_month = extract_month(window_files[-1])
+        output_path = output_dir / f"autocorrelation_{end_month}.tif"
+
+        with rasterio.open(output_path, "w", **profile) as destination:
+            blocks = list(iter_blocks(height, width, chunk_size))
+            progress = tqdm(
+                blocks,
+                desc=f"AR(1) window {sequence_number}/{len(start_indices)} ({end_month})",
+            )
+            for block in progress:
+                monthly_arrays = []
+                for path in window_files:
+                    with rasterio.open(path) as source:
+                        array = source.read(1, window=block, masked=True)
+                    monthly_arrays.append(array.astype(np.float64).filled(np.nan))
+
+                stack = np.stack(monthly_arrays, axis=-1)
+                block_height, block_width = stack.shape[:2]
+                result = np.full((block_height, block_width), np.nan, dtype=np.float32)
+
+                for row in range(block_height):
+                    for col in range(block_width):
+                        result[row, col] = calculate_ar1(stack[row, col, :])
+
+                destination.write(result, 1, window=block)
+
+        output_files.append(output_path)
+
+    return output_files
+
+
+def write_temporal_mean(
+    ar1_files: list[Path],
+    output_path: Path,
+    profile: dict,
+    height: int,
+    width: int,
+    chunk_size: int,
+) -> None:
+    """Write the pixel-wise arithmetic mean of all moving-window AR(1) layers."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    blocks = list(iter_blocks(height, width, chunk_size))
+
+    with ExitStack() as stack:
+        sources = [stack.enter_context(rasterio.open(path)) for path in ar1_files]
+        destination = stack.enter_context(rasterio.open(output_path, "w", **profile))
+
+        for block in tqdm(blocks, desc="Temporal mean AR(1)"):
+            total = np.zeros((int(block.height), int(block.width)), dtype=np.float64)
+            count = np.zeros((int(block.height), int(block.width)), dtype=np.uint32)
+
+            for source in sources:
+                array = (
+                    source.read(1, window=block, masked=True)
+                    .astype(np.float64)
+                    .filled(np.nan)
+                )
+                valid = np.isfinite(array)
+                total[valid] += array[valid]
+                count[valid] += 1
+
+            mean = np.full(total.shape, np.nan, dtype=np.float32)
+            valid = count > 0
+            mean[valid] = (total[valid] / count[valid]).astype(np.float32)
+            destination.write(mean, 1, window=block)
+
+
+def main() -> None:
+    args = parse_args()
+    if args.window_size < 2:
+        raise ValueError("--window-size must be at least 2.")
+    if args.step < 1 or args.chunk_size < 1:
+        raise ValueError("--step and --chunk-size must be positive integers.")
+
+    files = list_monthly_tifs(args.input_dir.resolve())
+    if len(files) < args.window_size:
+        raise ValueError(
+            f"Only {len(files)} monthly files were found, fewer than the "
+            f"requested {args.window_size}-month window."
+        )
+
+    profile, height, width = validate_raster_grid(files)
+    ar1_files = calculate_moving_ar1(
+        files=files,
+        output_dir=args.output_dir.resolve(),
+        profile=profile,
+        height=height,
+        width=width,
+        window_size=args.window_size,
+        step=args.step,
+        chunk_size=args.chunk_size,
+    )
+
+    if not args.skip_mean:
+        write_temporal_mean(
+            ar1_files=ar1_files,
+            output_path=args.mean_output.resolve(),
+            profile=profile,
+            height=height,
+            width=width,
+            chunk_size=args.chunk_size,
+        )
+
+    print(f"Completed: {len(ar1_files)} moving-window AR(1) raster(s).")
+    print(f"Moving-window outputs: {args.output_dir.resolve()}")
+    if not args.skip_mean:
+        print(f"Temporal-mean output: {args.mean_output.resolve()}")
+
+
+if __name__ == "__main__":
+    main()
